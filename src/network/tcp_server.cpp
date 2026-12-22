@@ -6,6 +6,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <poll.h>
 #include <unistd.h>
@@ -47,7 +48,7 @@ void TCPServer::start() {
         throw std::runtime_error("BIND FAILED");
     }
 
-    if (listen(server_fd, 10) < 0) {
+    if (listen(server_fd, 128) < 0) {
         close(server_fd);
         throw std::runtime_error("LISTEN FAILED");
     }
@@ -81,6 +82,9 @@ void TCPServer::accept_loop() {
             continue;
         }
 
+        int nodelay = 1;
+        setsockopt(client_socket, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+
         {
             std::lock_guard<std::mutex> lock(pending_mutex_);
             pending_clients_.push_back(client_socket);
@@ -111,7 +115,7 @@ void TCPServer::handle_client(int client_socket) {
         const std::string request = read_request(client_socket);
         if (request.empty()) break;
         const Request parsed = parse_request(request);
-        const std::string response = process_request(request, client_socket);
+        const std::string response = process_request(parsed, client_socket);
         send_response(client_socket, response);
         // Replication sends an ACK on the same socket before this response and
         // remains a one-shot exchange; client producers may keep connections
@@ -135,18 +139,12 @@ void TCPServer::send_response(int client_socket, const std::string& response) {
 }
 
 std::string TCPServer::process_request(
-    const std::string& request,
+    const Request& parsed,
     int client_socket
 ) {
     if (!broker) {
         return serialize_response(Response{false, "broker_unavailable", uint64_t(-1)});
     }
-
-    if (request.empty()) {
-        return serialize_response(Response{false, "empty_request", uint64_t(-1)});
-    }
-
-    const Request parsed = parse_request(request);
 
     if (parsed.type == REPLICATE || parsed.type == BATCH_REPLICATE || parsed.type == ACK || parsed.type == HEARTBEAT ||
         parsed.type == COMMIT) {

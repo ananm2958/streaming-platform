@@ -9,6 +9,7 @@
 #include <vector>
 
 class Broker;
+struct Request;
 
 class TCPServer {
 public:
@@ -27,7 +28,7 @@ private:
 
     std::string read_request(int client_socket);
     void send_response(int client_socket, const std::string& response);
-    std::string process_request(const std::string& request, int client_socket);
+    std::string process_request(const Request& request, int client_socket);
 
     int port;
     Broker* broker;

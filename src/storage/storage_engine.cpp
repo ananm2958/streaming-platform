@@ -65,6 +65,16 @@ uint64_t StorageEngine::append(
     return get_or_create_log(key).append(message);
 }
 
+std::vector<uint64_t> StorageEngine::append_batch(
+    const std::string& topic,
+    int partition,
+    const std::vector<std::string>& messages
+) {
+    if (messages.empty()) return {};
+    const std::string key = make_key(topic, partition);
+    return get_or_create_log(key).append_batch(messages);
+}
+
 std::string StorageEngine::fetch(
     const std::string& topic,
     int partition,

@@ -15,6 +15,11 @@ public:
     ~StorageEngine();
 
     uint64_t append(const std::string& topic, int partition, const std::string& message);
+    std::vector<uint64_t> append_batch(
+        const std::string& topic,
+        int partition,
+        const std::vector<std::string>& messages
+    );
 
     std::string fetch(const std::string& topic, int partition, uint64_t offset);
 

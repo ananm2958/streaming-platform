@@ -5,6 +5,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -38,6 +39,9 @@ bool send_one_shot_to_peer(
         close(socket_fd);
         return false;
     }
+
+    int nodelay = 1;
+    setsockopt(socket_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 
     if (!write_frame(socket_fd, payload)) {
         close(socket_fd);
@@ -243,8 +247,14 @@ void ReplicationManager::handle_replication_request(
     if (request.type == REPLICATE) {
         if (storage_.append(request.topic, request.partition, request.message) != request.fetch_offset) return;
     } else {
-        for (size_t i = 0; i < request.messages.size(); ++i)
-            if (storage_.append(request.topic, request.partition, request.messages[i]) != request.fetch_offset + i) return;
+        const std::vector<uint64_t> offsets = storage_.append_batch(
+            request.topic,
+            request.partition,
+            request.messages
+        );
+        if (offsets.size() != request.messages.size() ||
+            offsets.front() != request.fetch_offset ||
+            offsets.back() != request.fetch_offset + request.messages.size() - 1) return;
     }
 
     send_ack(

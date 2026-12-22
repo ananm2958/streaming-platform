@@ -1,16 +1,57 @@
 #include "log.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <memory>
 #include <stdexcept>
-#include <vector>
 #include <string>
-#include <fstream>
-#include <fcntl.h>
 #include <unistd.h>
+#include <vector>
 
 namespace fs = std::filesystem;
+
+namespace {
+
+constexpr size_t kMaxChunkBytes = 1024 * 1024;
+
+bool write_full(int fd, const char* data, size_t length) {
+    size_t written = 0;
+    while (written < length) {
+        const ssize_t n = write(fd, data + written, length - written);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        written += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool pread_full(int fd, void* buffer, size_t length, uint64_t offset) {
+    size_t received = 0;
+    auto* bytes = static_cast<char*>(buffer);
+    while (received < length) {
+        const ssize_t n = pread(
+            fd,
+            bytes + received,
+            length - received,
+            static_cast<off_t>(offset + received)
+        );
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        received += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+}  // namespace
 
 Log::Log(const std::string& log_directory, size_t max_segment_size, size_t sync_batch_size)
     : log_directory_(log_directory),
@@ -19,11 +60,20 @@ Log::Log(const std::string& log_directory, size_t max_segment_size, size_t sync_
       next_offset_(0),
       max_segment_size_(max_segment_size),
       wal_path_((fs::path(log_directory) / "append.wal").string()),
+      wal_fd_(-1),
       sync_batch_size_(std::max<size_t>(1, sync_batch_size)),
-      pending_appends_(0) {
+      pending_appends_(0),
+      first_unsynced_segment_index_(0) {
     fs::create_directories(log_directory_);
+    wal_fd_ = open(wal_path_.c_str(), O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (wal_fd_ < 0) throw std::runtime_error("unable to open WAL: " + wal_path_);
     load_existing_segments();
     recover_wal();
+    first_unsynced_segment_index_ = active_segment_index_;
+}
+
+Log::~Log() {
+    if (wal_fd_ >= 0) close(wal_fd_);
 }
 
 void Log::load_existing_segments() {
@@ -82,28 +132,98 @@ void Log::rebuild_index_from_segment(size_t segment_index) {
 }
 
 uint64_t Log::append(const std::string& message) {
+    const std::vector<uint64_t> offsets = append_batch(std::vector<std::string>{message});
+    if (offsets.empty()) throw std::runtime_error("append failed");
+    return offsets.front();
+}
+
+std::vector<uint64_t> Log::append_batch(const std::vector<std::string>& messages) {
     std::lock_guard<std::mutex> lock(mutex_);
-    const uint64_t offset = next_offset_;
-    write_wal(offset, message);
-    const uint64_t byte_position = active_segment->append(message);
-    if (offset % kIndexStride == 0 || byte_position == 0) {
-        index_.push_back(LogIndexEntry{offset, active_segment_index_, byte_position});
+    std::vector<uint64_t> offsets;
+    offsets.reserve(messages.size());
+    size_t index = 0;
+    while (index < messages.size()) {
+        const size_t begin = index;
+        uint64_t simulated_size = active_segment->sizes();
+        size_t chunk_bytes = 0;
+        while (index < messages.size() &&
+               pending_appends_ + (index - begin) < sync_batch_size_) {
+            if (index > begin && chunk_bytes >= kMaxChunkBytes) break;
+            const size_t record_bytes = sizeof(uint64_t) + messages[index].size();
+            chunk_bytes += record_bytes;
+            simulated_size += record_bytes;
+            ++index;
+            // A segment rolls after the record that fills it, matching append.
+            if (simulated_size >= max_segment_size_) break;
+        }
+        append_chunk(messages, begin, index, offsets);
     }
-    next_offset_++;
+    return offsets;
+}
 
-    if (active_segment->sizes() >= max_segment_size_) {
-        const std::string path = (fs::path(log_directory_) /
-                                  ("segment-" + std::to_string(segments.size()) + ".log"))
-                                     .string();
-        segments.push_back(std::make_unique<LogSegment>(path));
-        active_segment_index_ = segments.size() - 1;
-        active_segment = segments[active_segment_index_].get();
+void Log::append_chunk(
+    const std::vector<std::string>& messages,
+    size_t begin,
+    size_t end,
+    std::vector<uint64_t>& offsets
+) {
+    const size_t count = end - begin;
+    size_t segment_bytes = 0;
+    size_t wal_bytes = 0;
+    for (size_t i = begin; i < end; ++i) {
+        segment_bytes += sizeof(uint64_t) + messages[i].size();
+        wal_bytes += sizeof(uint64_t) * 2 + messages[i].size();
     }
 
-    ++pending_appends_;
+    std::string segment_buf(segment_bytes, '\0');
+    std::string wal_buf(wal_bytes, '\0');
+    uint64_t position = active_segment->sizes();
+    size_t segment_pos = 0;
+    size_t wal_pos = 0;
+    for (size_t i = begin; i < end; ++i) {
+        const uint64_t offset = next_offset_;
+        const uint64_t length = messages[i].size();
+        offsets.push_back(offset);
+        if (offset % kIndexStride == 0 || position == 0) {
+            index_.push_back(LogIndexEntry{offset, active_segment_index_, position});
+        }
+
+        std::memcpy(wal_buf.data() + wal_pos, &offset, sizeof(offset));
+        wal_pos += sizeof(offset);
+        std::memcpy(wal_buf.data() + wal_pos, &length, sizeof(length));
+        wal_pos += sizeof(length);
+        if (length > 0) {
+            std::memcpy(wal_buf.data() + wal_pos, messages[i].data(), length);
+            wal_pos += length;
+        }
+
+        std::memcpy(segment_buf.data() + segment_pos, &length, sizeof(length));
+        segment_pos += sizeof(length);
+        if (length > 0) {
+            std::memcpy(segment_buf.data() + segment_pos, messages[i].data(), length);
+            segment_pos += length;
+        }
+
+        position += sizeof(uint64_t) + length;
+        ++next_offset_;
+    }
+
+    if (!write_full(wal_fd_, wal_buf.data(), wal_buf.size())) {
+        throw std::runtime_error("unable to write WAL");
+    }
+    active_segment->append_bytes(segment_buf.data(), segment_buf.size());
+    pending_appends_ += count;
+    if (active_segment->sizes() >= max_segment_size_) rotate_segment();
     if (pending_appends_ >= sync_batch_size_) sync_pending();
+}
 
-    return offset;
+void Log::rotate_segment() {
+    const std::string path = (fs::path(log_directory_) /
+                              ("segment-" + std::to_string(segments.size()) + ".log"))
+                                 .string();
+    segments.push_back(std::make_unique<LogSegment>(path));
+    active_segment_index_ = segments.size() - 1;
+    active_segment = segments[active_segment_index_].get();
 }
 
 std::string Log::fetch(uint64_t offset) {
@@ -140,53 +260,47 @@ void Log::flush() {
     if (pending_appends_ > 0) sync_pending();
 }
 
-void Log::write_wal(uint64_t offset, const std::string& message) {
-    fs::create_directories(fs::path(wal_path_).parent_path());
-    std::ofstream wal(wal_path_, std::ios::binary | std::ios::app);
-    if (!wal) throw std::runtime_error("unable to open WAL: " + wal_path_);
-    const uint64_t length = message.size();
-    wal.write(reinterpret_cast<const char*>(&offset), sizeof(offset));
-    wal.write(reinterpret_cast<const char*>(&length), sizeof(length));
-    wal.write(message.data(), static_cast<std::streamsize>(length));
-    if (!wal) throw std::runtime_error("unable to write WAL");
-}
-
-void Log::sync_wal() {
-    const int fd = open(wal_path_.c_str(), O_RDONLY);
-    if (fd < 0 || fsync(fd) != 0) { if (fd >= 0) close(fd); throw std::runtime_error("WAL fsync failed"); }
-    close(fd);
-}
-
-void Log::clear_wal() {
-    std::ofstream wal(wal_path_, std::ios::binary | std::ios::trunc);
-    wal.close();
-}
-
 void Log::sync_pending() {
     // WAL reaches stable storage before any corresponding segment data.
-    sync_wal();
-    for (const auto& segment : segments) segment->sync();
-    clear_wal();
+    // Only segments written since the previous barrier are synced.
+    if (fdatasync(wal_fd_) != 0) throw std::runtime_error("WAL fsync failed");
+    for (size_t i = first_unsynced_segment_index_; i < segments.size(); ++i) {
+        segments[i]->sync();
+    }
+    if (ftruncate(wal_fd_, 0) != 0) throw std::runtime_error("unable to clear WAL");
     pending_appends_ = 0;
+    first_unsynced_segment_index_ = active_segment_index_;
 }
 
 void Log::recover_wal() {
-    if (!fs::exists(wal_path_) || fs::file_size(wal_path_) == 0) return;
-    std::ifstream wal(wal_path_, std::ios::binary);
-    while (true) {
-        uint64_t offset = 0, length = 0;
-        if (!wal.read(reinterpret_cast<char*>(&offset), sizeof(offset))) break;
-        if (!wal.read(reinterpret_cast<char*>(&length), sizeof(length)) || length > 16 * 1024 * 1024) break;
+    const off_t end = lseek(wal_fd_, 0, SEEK_END);
+    if (end <= 0) return;
+
+    bool appended = false;
+    const size_t recovery_start = active_segment_index_;
+    uint64_t position = 0;
+    while (position < static_cast<uint64_t>(end)) {
+        uint64_t offset = 0;
+        uint64_t length = 0;
+        if (!pread_full(wal_fd_, &offset, sizeof(offset), position)) break;
+        position += sizeof(offset);
+        if (!pread_full(wal_fd_, &length, sizeof(length), position) || length > 16 * 1024 * 1024) break;
+        position += sizeof(length);
         std::string message(length, '\0');
-        if (!wal.read(message.data(), static_cast<std::streamsize>(length))) break;
+        if (length > 0 && !pread_full(wal_fd_, message.data(), length, position)) break;
+        position += length;
         if (offset == next_offset_) {
-            const uint64_t position = active_segment->append(message);
-            if (next_offset_ % kIndexStride == 0 || position == 0) {
-                index_.push_back(LogIndexEntry{next_offset_, active_segment_index_, position});
+            const uint64_t byte_position = active_segment->append(message);
+            if (next_offset_ % kIndexStride == 0 || byte_position == 0) {
+                index_.push_back(LogIndexEntry{next_offset_, active_segment_index_, byte_position});
             }
             ++next_offset_;
+            appended = true;
+            if (active_segment->sizes() >= max_segment_size_) rotate_segment();
         }
     }
-    if (next_offset_ > 0) for (const auto& segment : segments) segment->sync();
-    clear_wal();
+    if (appended) {
+        for (size_t i = recovery_start; i < segments.size(); ++i) segments[i]->sync();
+    }
+    if (ftruncate(wal_fd_, 0) != 0) throw std::runtime_error("unable to clear WAL");
 }

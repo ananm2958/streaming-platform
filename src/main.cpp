@@ -37,6 +37,7 @@ std::vector<ClusterPeer> parse_peers(const std::string& peers_arg) {
 
     std::stringstream stream(peers_arg);
     std::string entry;
+    
     while (std::getline(stream, entry, ',')) {
         std::stringstream peer_stream(entry);
         std::string id;
@@ -107,9 +108,12 @@ int main(int argc, char* argv[]) {
     }
 
     const BrokerType broker_type = parse_role(role);
+
     if (broker_type == LEADER) {
         leader_id = broker_id;
-    } else if (leader_id <= 0) {
+    } 
+    
+    else if (leader_id <= 0) {
         std::cerr << "Followers must specify --leader-id\n";
         print_usage();
         return 1;
@@ -120,6 +124,7 @@ int main(int argc, char* argv[]) {
 
     const std::string broker_data_dir =
         data_dir + "/broker-" + std::to_string(broker_id);
+
 
     const BrokerConfig config(
         port,
@@ -133,6 +138,7 @@ int main(int argc, char* argv[]) {
 
     // Default storage policy: sync after 64 records or five milliseconds.
     StorageEngine storage(config.get_data_directory(), 1024 * 1024);
+
     // ReplicationManager owns runtime heartbeat/election state for this broker.
     ReplicationManager replication(config, storage);
     Broker broker(config, storage, replication);

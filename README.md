@@ -103,7 +103,7 @@ make test
 | `tests/protocol_test` | Binary request/response encoding and batch codec round trips |
 | `tests/integration_test` | Three-broker replication, forwarding, quorum commits, leader crash, election, and post-failover produce |
 | `tests/storage_test` | Segmented-log persistence, offset-index rebuild, WAL recovery, and segment-write throughput |
-| `tests/performance_test` | Localhost TCP throughput for a batch of 256 x 512-byte messages |
+| `tests/performance_test` | Sustained localhost TCP throughput for repeated batches of 256 x 512-byte messages |
 
 The integration test prints the observed loopback leader-failover time:
 

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <exception>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -38,6 +39,8 @@ bool connect_to_host(const std::string& host, int port, int& socket_fd) {
         return false;
     }
 
+    int nodelay = 1;
+    setsockopt(socket_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
     return true;
 }
 
@@ -314,20 +317,24 @@ Response Broker::handle_batch_produce(const Request& request) {
     }
 
     if (request.topic.empty() || request.partition < 0) return Response{false, "invalid_batch", uint64_t(-1)};
-    Response result{true, "", 0}; result.appended_offsets.reserve(request.messages.size());
-    const uint64_t first_offset = storage_.append(request.topic, request.partition, request.messages.front());
-    result.appended_offsets.push_back(first_offset);
-    for (size_t i = 1; i < request.messages.size(); ++i)
-        result.appended_offsets.push_back(storage_.append(request.topic, request.partition, request.messages[i]));
+    Response result{true, "", 0};
+    result.appended_offsets = storage_.append_batch(
+        request.topic,
+        request.partition,
+        request.messages
+    );
+    if (result.appended_offsets.size() != request.messages.size()) {
+        return Response{false, "append_failed", uint64_t(-1)};
+    }
     groups_.refresh_topic(request.topic, topic_partitions(request.topic));
+    const uint64_t first_offset = result.appended_offsets.front();
     const uint64_t last_offset = result.appended_offsets.back();
     if (!replication_.replicate_batch(request.topic, request.partition, first_offset, request.messages) ||
         !replication_.wait_for_quorum(request.topic, request.partition, last_offset, kQuorumTimeout))
         return Response{false, "quorum_timeout", last_offset};
-    for (uint64_t offset : result.appended_offsets) {
-        replication_.mark_committed(request.topic, request.partition, offset);
-        replication_.broadcast_commit(request.topic, request.partition, offset);
-    }
+    // The commit index is a high-water mark, so one update covers the batch.
+    replication_.mark_committed(request.topic, request.partition, last_offset);
+    replication_.broadcast_commit(request.topic, request.partition, last_offset);
     result.appended_offset = last_offset;
     return result;
 }
